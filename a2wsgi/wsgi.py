@@ -140,7 +140,10 @@ def build_environ(scope: HTTPScope, body: Body) -> Environ:
         # HTTPbis say only ASCII chars are allowed in headers, but we latin1 just in case
         value = value.decode("latin1")
         if corrected_name in environ:
-            value = environ[corrected_name] + "," + value
+            # Repeated cookie fields (HTTP/2, HTTP/3) are joined with "; ",
+            # see RFC 9113 section 8.2.3; other fields are joined with ",".
+            separator = "; " if corrected_name == "HTTP_COOKIE" else ","
+            value = environ[corrected_name] + separator + value
         environ[corrected_name] = value
     return environ
 

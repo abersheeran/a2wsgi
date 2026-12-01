@@ -198,6 +198,56 @@ async def test_build_environ():
 
 
 @pytest.mark.asyncio
+async def test_build_environ_joins_split_cookie_headers():
+    # HTTP/2 and HTTP/3 clients may send the cookie header as several fields;
+    # RFC 9113 section 8.2.3 requires them to be joined with "; " (not ",")
+    # before being passed to a non-HTTP/2 context such as a WSGI environ.
+    scope = {
+        "type": "http",
+        "http_version": "2",
+        "method": "GET",
+        "scheme": "https",
+        "path": "/",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"www.example.org"),
+            (b"cookie", b"a=1"),
+            (b"cookie", b"b=2"),
+            (b"accept", b"text/html"),
+            (b"accept", b"text/plain"),
+        ],
+        "client": ("134.56.78.4", 1453),
+        "server": ("www.example.org", 443),
+    }
+
+    async def receive():
+        raise NotImplementedError
+
+    environ = build_environ(scope, Body(asyncio.get_event_loop(), receive))
+    assert environ["HTTP_COOKIE"] == "a=1; b=2"
+    # Other repeated headers keep the comma-joined form.
+    assert environ["HTTP_ACCEPT"] == "text/html,text/plain"
+
+
+def echo_cookie(environ, start_response):
+    output = environ.get("HTTP_COOKIE", "").encode()
+    start_response("200 OK", [("Content-Length", str(len(output)))])
+    return [output]
+
+
+@pytest.mark.asyncio
+async def test_wsgi_split_cookie_headers():
+    app = WSGIMiddleware(echo_cookie)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        response = await client.get(
+            "/", headers=[("cookie", "session=abc"), ("cookie", "theme=dark")]
+        )
+        assert response.text == "session=abc; theme=dark"
+
+
+@pytest.mark.asyncio
 async def test_build_environ_with_env():
     os.environ["SCRIPT_NAME"] = "/urlprefix"
 
