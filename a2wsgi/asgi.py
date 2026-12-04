@@ -1,9 +1,21 @@
 import asyncio
 import collections
+import os
 import threading
 from http import HTTPStatus
 from io import BytesIO
-from typing import Any, Coroutine, Deque, Iterable, Optional, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Coroutine,
+    Deque,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Tuple,
+    TypeVar,
+)
 from typing import cast as typing_cast
 
 from .asgi_typing import HTTPScope, ASGIApp, ReceiveEvent, SendEvent
@@ -113,12 +125,22 @@ def build_scope(environ: Environ) -> HTTPScope:
     return scope
 
 
+_LoopState = Tuple[
+    asyncio.AbstractEventLoop,
+    threading.Thread,
+    int,
+    threading.Event,
+]
+
+
 class ASGIMiddleware:
     """
     Convert ASGIApp to WSGIApp.
 
     wait_time: After the http response ends, the maximum time to wait for the ASGI app to run.
     """
+
+    loop: asyncio.AbstractEventLoop
 
     def __init__(
         self,
@@ -127,12 +149,139 @@ class ASGIMiddleware:
         loop: Optional[asyncio.AbstractEventLoop] = None,
     ) -> None:
         self.app = app
-        if loop is None:
-            loop = asyncio.new_event_loop()
-            loop_threading = threading.Thread(target=loop.run_forever, daemon=True)
-            loop_threading.start()
-        self.loop = loop
         self.wait_time = wait_time
+        self._loop_locks: Dict[int, threading.Lock] = {}
+        self._loop_state: Optional[_LoopState] = None
+        if loop is not None:
+            self.loop = loop
+
+    if not TYPE_CHECKING:
+
+        def __getattr__(self, name: str) -> Any:
+            if name == "loop":
+                return self._ensure_loop()
+            raise AttributeError(
+                f"'{type(self).__name__}' object has no attribute '{name}'"
+            )
+
+        def __setattr__(self, name: str, value: Any) -> None:
+            if name == "loop" and not any(
+                "loop" in cls.__dict__ for cls in type(self).__mro__
+            ):
+                state = self.__dict__.get("_loop_state")
+                if state is not None and value is state[0]:
+                    self.__dict__.pop("loop", None)
+                    return
+            super().__setattr__(name, value)
+
+    @staticmethod
+    def _create_loop(pid: int) -> _LoopState:
+        loop = asyncio.new_event_loop()
+        started = threading.Event()
+        stopped = threading.Event()
+        running = False
+        start_error: List[BaseException] = []
+
+        def mark_started() -> None:
+            nonlocal running
+            running = True
+            started.set()
+
+        def run_loop() -> None:
+            try:
+                loop.call_soon(mark_started)
+                loop.run_forever()
+            except BaseException as exc:
+                if not running:
+                    start_error.append(exc)
+                    return
+                raise
+            finally:
+                stopped.set()
+                started.set()
+
+        thread = threading.Thread(target=run_loop, daemon=True)
+        try:
+            thread.start()
+        except BaseException:
+            loop.close()
+            raise
+
+        try:
+            started.wait()
+        except BaseException:
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(loop.stop)
+                except RuntimeError:
+                    pass
+            raise
+
+        if start_error:
+            thread.join()
+            if not loop.is_closed():
+                loop.close()
+            raise start_error[0]
+        if not running:
+            thread.join()
+            if not loop.is_closed():
+                loop.close()
+            raise RuntimeError("Event loop stopped before starting")
+
+        return (loop, thread, pid, stopped)
+
+    @staticmethod
+    def _get_usable_loop(
+        state: Optional[_LoopState],
+        pid: int,
+    ) -> Optional[asyncio.AbstractEventLoop]:
+        if state is None:
+            return None
+        loop, thread, loop_pid, stopped = state
+        if (
+            loop_pid == pid
+            and not stopped.is_set()
+            and not loop.is_closed()
+            and loop.is_running()
+            and thread.is_alive()
+        ):
+            return loop
+        return None
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        pid = os.getpid()
+        loop = self._get_usable_loop(self._loop_state, pid)
+        if loop is not None:
+            return loop
+
+        lock = self._loop_locks.setdefault(pid, threading.Lock())
+        with lock:
+            pid = os.getpid()
+            state = self._loop_state
+            loop = self._get_usable_loop(state, pid)
+            if loop is not None:
+                return loop
+
+            old_state = state
+            new_state = self._create_loop(pid)
+            self._loop_state = new_state
+            for stale_pid in list(self._loop_locks):
+                if stale_pid != pid:
+                    self._loop_locks.pop(stale_pid, None)
+
+        if old_state is not None:
+            old_loop, _, old_pid, old_stopped = old_state
+            if old_pid == pid and not old_loop.is_closed():
+                if not old_stopped.is_set() and not old_loop.is_running():
+                    old_stopped.wait(timeout=0.05)
+                if (
+                    old_stopped.is_set()
+                    and not old_loop.is_closed()
+                    and not old_loop.is_running()
+                ):
+                    old_loop.close()
+
+        return new_state[0]
 
     def __call__(
         self, environ: Environ, start_response: StartResponse
