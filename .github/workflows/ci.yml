@@ -33,18 +33,23 @@ jobs:
     needs: tests
     if: startsWith(github.ref, 'refs/tags/')
 
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
 
-      - uses: pdm-project/setup-pdm@v4
-        name: Setup Python and PDM
+      - uses: actions/setup-python@v6
+        id: setup-python
         with:
           python-version: "3.10"
-          architecture: x64
-          version: 2.20.1
+
+      - name: Setup PDM
+        run: python -m pip install "pdm==2.20.1" "unearth<0.19" "httpx<0.29"
 
       - name: Publish
         run: |
-          pdm publish --username __token__ --password ${{ secrets.PYPI_API_TOKEN }}
+          pdm use -f "${{ steps.setup-python.outputs.python-path }}"
+          pdm publish
+        env:
+          PDM_PUBLISH_USERNAME: __token__
+          PDM_PUBLISH_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
