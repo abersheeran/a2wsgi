@@ -8,18 +8,20 @@ jobs:
     runs-on: "${{ matrix.os }}"
     strategy:
       matrix:
-        python-version: [3.8, 3.9, "3.10", "3.11", "3.12"]
-        os: [ubuntu-latest, windows-latest, macos-13]
+        python-version: ["3.8", "3.9", "3.10", "3.11", "3.12"]
+        os: [ubuntu-24.04, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
-      - uses: pdm-project/setup-pdm@v4
-        name: Setup Python and PDM
+      - uses: actions/setup-python@v6
+        id: setup-python
         with:
           python-version: ${{ matrix.python-version }}
-          architecture: x64
-          version: 2.20.1
+      - name: Setup PDM
+        run: python -m pip install "pdm==2.20.1" "unearth<0.19" "httpx<0.29"
       - name: Install dependencies
         run: |
+          pdm venv create -w venv --force "${{ steps.setup-python.outputs.python-path }}"
+          pdm use -f --venv in-project
           pdm sync -v -dG dev -dG test --no-self
 
       - name: Tests
