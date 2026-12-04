@@ -40,7 +40,7 @@ WSGI_APP = ASGIMiddleware(ASGI_APP)
 
 `ASGIMiddleware` will wait for the ASGI application's Background Task to complete before returning the last null byte. But sometimes you may not want to wait indefinitely for the execution of the Background Task of the ASGI application, then you only need to give the parameter `ASGIMiddleware(..., wait_time=5.0)`, after the time exceeds, the ASGI task corresponding to the request will be tried to cancel, and the last null byte will be returned.
 
-You can also specify your own event loop through the `loop` parameter instead of the default event loop. Like `ASGIMiddleware(..., loop=faster_loop)`
+You can also specify your own event loop through the `loop` parameter instead of the default event loop, like `ASGIMiddleware(..., loop=faster_loop)`. When passing a custom `loop`, you are responsible for running it (for example in a background thread) and managing its lifecycle across process forks.
 
 ### Access the original `Scope`/`Environ`
 
