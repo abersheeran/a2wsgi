@@ -4,7 +4,7 @@ import os
 import threading
 from http import HTTPStatus
 from io import BytesIO
-from typing import Any, Coroutine, Deque, Iterable, Optional, TypeVar
+from typing import Any, Coroutine, Deque, Iterable, Optional, Tuple, TypeVar
 from typing import cast as typing_cast
 
 from .asgi_typing import HTTPScope, ASGIApp, ReceiveEvent, SendEvent
@@ -129,36 +129,71 @@ class ASGIMiddleware:
     ) -> None:
         self.app = app
         self.wait_time = wait_time
+        self._loop = loop
         self._loop_lock = threading.Lock()
-        self._loop_pid = os.getpid()
-        self._loop_thread: Optional[threading.Thread] = None
-        self._own_loop = loop is None
-        self.loop = loop if loop is not None else self._create_loop()
+        self._loop_state: Optional[
+            Tuple[asyncio.AbstractEventLoop, threading.Thread, int]
+        ] = None
 
-    def _create_loop(self) -> asyncio.AbstractEventLoop:
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop:
+        return self._ensure_loop()
+
+    @staticmethod
+    def _create_loop(
+        pid: int,
+    ) -> Tuple[asyncio.AbstractEventLoop, threading.Thread, int]:
         loop = asyncio.new_event_loop()
-        self._loop_thread = threading.Thread(
-            target=loop.run_forever, daemon=True
-        )
-        self._loop_thread.start()
-        self._loop_pid = os.getpid()
-        return loop
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        try:
+            thread.start()
+        except BaseException:
+            loop.close()
+            raise
+        return (loop, thread, pid)
 
-    def _loop_thread_dead(self) -> bool:
-        return self._loop_thread is None or not self._loop_thread.is_alive()
+    @staticmethod
+    def _get_usable_loop(
+        state: Optional[Tuple[asyncio.AbstractEventLoop, threading.Thread, int]],
+        pid: int,
+    ) -> Optional[asyncio.AbstractEventLoop]:
+        if state is None:
+            return None
+        loop, thread, loop_pid = state
+        if loop_pid == pid and not loop.is_closed() and thread.is_alive():
+            return loop
+        return None
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
-        if not self._own_loop:
-            return self.loop
+        if self._loop is not None:
+            return self._loop
+
+        pid = os.getpid()
+        loop = self._get_usable_loop(self._loop_state, pid)
+        if loop is not None:
+            return loop
 
         with self._loop_lock:
+            pid = os.getpid()
+            state = self._loop_state
+            loop = self._get_usable_loop(state, pid)
+            if loop is not None:
+                return loop
+
+            old_state = state
+            new_state = self._create_loop(pid)
+            self._loop_state = new_state
+
+        if old_state is not None:
+            old_loop, _, old_pid = old_state
             if (
-                self._loop_pid != os.getpid()
-                or self.loop.is_closed()
-                or self._loop_thread_dead()
+                old_pid == pid
+                and not old_loop.is_closed()
+                and not old_loop.is_running()
             ):
-                self.loop = self._create_loop()
-        return self.loop
+                old_loop.close()
+
+        return new_state[0]
 
     def __call__(
         self, environ: Environ, start_response: StartResponse

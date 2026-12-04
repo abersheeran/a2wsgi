@@ -1,11 +1,56 @@
 import asyncio
 import concurrent.futures
+import os
+import subprocess
+import sys
+import textwrap
+import threading
+import warnings
 from collections import Counter
+from typing import Optional
 
 import httpx
 import pytest
 
 from a2wsgi.asgi import ASGIMiddleware, build_scope
+
+
+def _stop_and_close_loop(
+    loop: asyncio.AbstractEventLoop,
+    thread: Optional[threading.Thread] = None,
+) -> None:
+    if not loop.is_closed():
+        if loop.is_running():
+            loop.call_soon_threadsafe(loop.stop)
+        if thread is not None:
+            thread.join(timeout=5)
+        if not loop.is_running():
+            loop.close()
+
+
+def _cleanup_middleware_loop(app: ASGIMiddleware) -> None:
+    state = app._loop_state
+    if state is not None:
+        loop, thread, _ = state
+        _stop_and_close_loop(loop, thread)
+
+
+def _run_fork_script(script: str) -> subprocess.CompletedProcess:
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = os.environ.copy()
+    existing_pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = (
+        repo_root
+        if not existing_pythonpath
+        else f"{repo_root}{os.pathsep}{existing_pythonpath}"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(script)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
 
 
 async def hello_world(scope, receive, send):
@@ -110,43 +155,326 @@ def test_asgi_post():
         assert response.text == "hi boy"
 
 
-def test_asgi_recreates_internal_loop_after_fork(monkeypatch):
+def test_asgi_internal_loop_lazy_init_and_reuse():
     app = ASGIMiddleware(hello_world)
-    original_loop = app.loop
-    original_pid = app._loop_pid
+    assert app._loop_state is None
+    try:
+        with httpx.Client(
+            transport=httpx.WSGITransport(app=app), base_url="http://testserver:80"
+        ) as client:
+            first = client.get("/")
+            first_loop = app.loop
+            second = client.get("/")
+            second_loop = app.loop
 
-    monkeypatch.setattr(
-        "a2wsgi.asgi.os.getpid", lambda: original_pid + 1
+        assert first.status_code == 200
+        assert first.text == "Hello, world!"
+        assert second.status_code == 200
+        assert second.text == "Hello, world!"
+        assert first_loop is second_loop
+    finally:
+        _cleanup_middleware_loop(app)
+
+
+def test_asgi_loop_property_initializes_on_access():
+    app = ASGIMiddleware(hello_world)
+    assert app._loop_state is None
+    try:
+        loop = app.loop
+        assert isinstance(loop, asyncio.AbstractEventLoop)
+        assert not loop.is_closed()
+
+        with httpx.Client(
+            transport=httpx.WSGITransport(app=app), base_url="http://testserver:80"
+        ) as client:
+            response = client.get("/")
+
+        assert response.status_code == 200
+        assert response.text == "Hello, world!"
+        assert app.loop is loop
+    finally:
+        _cleanup_middleware_loop(app)
+
+
+def test_asgi_custom_loop_preserved(monkeypatch):
+    custom_loop = asyncio.new_event_loop()
+    custom_thread = threading.Thread(target=custom_loop.run_forever, daemon=True)
+    custom_thread.start()
+    try:
+        app = ASGIMiddleware(hello_world, loop=custom_loop)
+        assert app._loop_state is None
+        assert app.loop is custom_loop
+
+        original_pid = os.getpid()
+        with httpx.Client(
+            transport=httpx.WSGITransport(app=app), base_url="http://testserver:80"
+        ) as client:
+            first = client.get("/")
+            monkeypatch.setattr("a2wsgi.asgi.os.getpid", lambda: original_pid + 1)
+            second = client.get("/")
+
+        assert first.status_code == 200
+        assert first.text == "Hello, world!"
+        assert second.status_code == 200
+        assert second.text == "Hello, world!"
+        assert app.loop is custom_loop
+        assert app._loop_state is None
+    finally:
+        _stop_and_close_loop(custom_loop, custom_thread)
+
+
+def test_asgi_concurrent_first_requests_share_single_loop(monkeypatch):
+    app = ASGIMiddleware(hello_world)
+    create_count = 0
+    count_lock = threading.Lock()
+    original_create = ASGIMiddleware._create_loop
+
+    def counting_create(pid):
+        nonlocal create_count
+        with count_lock:
+            create_count += 1
+        return original_create(pid)
+
+    monkeypatch.setattr(ASGIMiddleware, "_create_loop", staticmethod(counting_create))
+
+    workers = 8
+    barrier = threading.Barrier(workers)
+
+    def make_request():
+        barrier.wait(timeout=5)
+        with httpx.Client(
+            transport=httpx.WSGITransport(app=app), base_url="http://testserver:80"
+        ) as client:
+            response = client.get("/")
+            return response.status_code, response.text, app.loop
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(make_request) for _ in range(workers)]
+            results = [future.result(timeout=10) for future in futures]
+
+        assert create_count == 1
+        loops = {loop for _, _, loop in results}
+        assert len(loops) == 1
+        for status_code, text, _ in results:
+            assert status_code == 200
+            assert text == "Hello, world!"
+    finally:
+        _cleanup_middleware_loop(app)
+
+
+def test_asgi_recreates_internal_loop_after_pid_change(monkeypatch):
+    app = ASGIMiddleware(hello_world)
+    original_loop = None
+    original_thread = None
+    try:
+        with httpx.Client(
+            transport=httpx.WSGITransport(app=app), base_url="http://testserver:80"
+        ) as client:
+            first = client.get("/")
+            assert first.status_code == 200
+            assert app._loop_state is not None
+            original_loop, original_thread, original_pid = app._loop_state
+
+            monkeypatch.setattr("a2wsgi.asgi.os.getpid", lambda: original_pid + 1)
+            second = client.get("/")
+
+        assert second.status_code == 200
+        assert second.text == "Hello, world!"
+        assert app.loop is not original_loop
+        assert not original_loop.is_closed()
+    finally:
+        _cleanup_middleware_loop(app)
+        if original_loop is not None:
+            _stop_and_close_loop(original_loop, original_thread)
+
+
+def test_asgi_recreates_internal_loop_when_stopped_or_closed():
+    app = ASGIMiddleware(hello_world)
+    try:
+        with httpx.Client(
+            transport=httpx.WSGITransport(app=app), base_url="http://testserver:80"
+        ) as client:
+            first = client.get("/")
+            assert first.status_code == 200
+            assert app._loop_state is not None
+            original_loop, original_thread, _ = app._loop_state
+
+            original_loop.call_soon_threadsafe(original_loop.stop)
+            original_thread.join(timeout=5)
+            assert not original_thread.is_alive()
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                second = client.get("/")
+
+            assert second.status_code == 200
+            assert second.text == "Hello, world!"
+            assert app.loop is not original_loop
+            assert original_loop.is_closed()
+            assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
+
+            second_loop, second_thread, _ = app._loop_state
+            _stop_and_close_loop(second_loop, second_thread)
+            assert second_loop.is_closed()
+
+            third = client.get("/")
+            assert third.status_code == 200
+            assert third.text == "Hello, world!"
+            assert app.loop is not second_loop
+    finally:
+        _cleanup_middleware_loop(app)
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "fork"), reason="os.fork is not available on this platform"
+)
+def test_asgi_real_fork_before_first_request():
+    proc = _run_fork_script(
+        """
+        import os
+        import signal
+        import warnings
+        import httpx
+        from a2wsgi import ASGIMiddleware
+
+        async def hello_world(scope, receive, send):
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"text/plain")],
+                }
+            )
+            await send({"type": "http.response.body", "body": b"Hello, world!"})
+
+        app = ASGIMiddleware(hello_world)
+        assert app._loop_state is None
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            pid = os.fork()
+
+        if pid == 0:
+            signal.alarm(5)
+            try:
+                with httpx.Client(
+                    transport=httpx.WSGITransport(app=app),
+                    base_url="http://testserver:80",
+                ) as client:
+                    response = client.get("/")
+                assert response.status_code == 200
+                assert response.text == "Hello, world!"
+                assert app._loop_state is not None
+                assert app._loop_state[2] == os.getpid()
+                loop, thread, _ = app._loop_state
+                loop.call_soon_threadsafe(loop.stop)
+                thread.join(timeout=5)
+                loop.close()
+            except BaseException as exc:
+                print(repr(exc), flush=True)
+                os._exit(1)
+            os._exit(0)
+
+        mt_warnings = [
+            str(w.message)
+            for w in caught
+            if issubclass(w.category, DeprecationWarning)
+            and "multi-threaded" in str(w.message)
+        ]
+        assert not mt_warnings, mt_warnings
+
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
+        with httpx.Client(
+            transport=httpx.WSGITransport(app=app),
+            base_url="http://testserver:80",
+        ) as client:
+            response = client.get("/")
+        assert response.status_code == 200
+        assert response.text == "Hello, world!"
+        loop, thread, _ = app._loop_state
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+        loop.close()
+        """
     )
-
-    with httpx.Client(
-        transport=httpx.WSGITransport(app=app), base_url="http://testserver:80"
-    ) as client:
-        response = client.get("/")
-
-    assert response.status_code == 200
-    assert response.text == "Hello, world!"
-    assert app.loop is not original_loop
+    assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
 
 
-def test_asgi_recreates_internal_loop_when_thread_is_dead():
-    app = ASGIMiddleware(hello_world)
-    original_loop = app.loop
+@pytest.mark.skipif(
+    not hasattr(os, "fork"), reason="os.fork is not available on this platform"
+)
+def test_asgi_real_fork_after_request():
+    proc = _run_fork_script(
+        """
+        import os
+        import signal
+        import httpx
+        from a2wsgi import ASGIMiddleware
 
-    class DeadThread:
-        def is_alive(self):
-            return False
+        async def hello_world(scope, receive, send):
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"text/plain")],
+                }
+            )
+            await send({"type": "http.response.body", "body": b"Hello, world!"})
 
-    app._loop_thread = DeadThread()
+        app = ASGIMiddleware(hello_world)
+        with httpx.Client(
+            transport=httpx.WSGITransport(app=app),
+            base_url="http://testserver:80",
+        ) as client:
+            parent_first = client.get("/")
+        assert parent_first.status_code == 200
+        parent_loop = app.loop
 
-    with httpx.Client(
-        transport=httpx.WSGITransport(app=app), base_url="http://testserver:80"
-    ) as client:
-        response = client.get("/")
+        pid = os.fork()
+        if pid == 0:
+            signal.alarm(5)
+            try:
+                with httpx.Client(
+                    transport=httpx.WSGITransport(app=app),
+                    base_url="http://testserver:80",
+                ) as client:
+                    response = client.get("/")
+                assert response.status_code == 200
+                assert response.text == "Hello, world!"
+                assert app.loop is not parent_loop
+                assert app._loop_state is not None
+                assert app._loop_state[2] == os.getpid()
+                loop, thread, _ = app._loop_state
+                loop.call_soon_threadsafe(loop.stop)
+                thread.join(timeout=5)
+                loop.close()
+            except BaseException as exc:
+                print(repr(exc), flush=True)
+                os._exit(1)
+            os._exit(0)
 
-    assert response.status_code == 200
-    assert response.text == "Hello, world!"
-    assert app.loop is not original_loop
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
+        with httpx.Client(
+            transport=httpx.WSGITransport(app=app),
+            base_url="http://testserver:80",
+        ) as client:
+            parent_second = client.get("/")
+        assert parent_second.status_code == 200
+        assert parent_second.text == "Hello, world!"
+        assert app.loop is parent_loop
+
+        loop, thread, _ = app._loop_state
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+        loop.close()
+        """
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
 
 
 def test_asgi_exception():
