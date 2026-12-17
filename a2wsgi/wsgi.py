@@ -1,6 +1,7 @@
 import asyncio
 import contextvars
 import functools
+import io
 import os
 import sys
 import typing
@@ -67,16 +68,21 @@ class Body:
         if not self.has_more:
             return []
         if hint == -1:
-            raw_data = self.read(-1)
-            bytelist = raw_data.split(b"\n")
-            if raw_data[-1] == 10:  # 10 -> b"\n"
-                bytelist.pop(len(bytelist) - 1)
-            return [line + b"\n" for line in bytelist]
-        return [self.readline() for _ in range(hint)]
+            return io.BytesIO(self.read(-1)).readlines()
+        lines = []
+        for _ in range(hint):
+            line = self.readline()
+            if not line:
+                break
+            lines.append(line)
+        return lines
 
     def __iter__(self) -> typing.Generator[bytes, None, None]:
         while self.has_more:
-            yield self.readline()
+            line = self.readline()
+            if not line:
+                break
+            yield line
 
 
 ENC, ESC = sys.getfilesystemencoding(), "surrogateescape"
