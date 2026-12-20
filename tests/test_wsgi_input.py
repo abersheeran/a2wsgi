@@ -50,3 +50,49 @@ async def test_wsgi_input_sized_readline(chunks, sizes, pre_read):
             assert response.json() == [part.hex() for part in expected]
     finally:
         middleware.executor.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        (),
+        (b"abc",),
+        (b"a\nb",),
+        (b"a\n", b"b\n"),
+        (b"", b"a\nb\n", b""),
+        (b"a\r\nb\rc",),
+    ],
+)
+@pytest.mark.parametrize("method", ["readlines", "readlines(5)", "iter"])
+async def test_wsgi_input_lines(chunks, method):
+    # every case has fewer than 5 lines, so all three return every line
+    expected = io.BytesIO(b"".join(chunks)).readlines()
+
+    def app(environ, start_response):
+        stream = environ["wsgi.input"]
+        if method == "readlines":
+            result = stream.readlines()
+        elif method == "readlines(5)":
+            result = stream.readlines(5)
+        else:
+            result = list(stream)
+        output = json.dumps([part.hex() for part in result]).encode()
+        start_response("200 OK", [("Content-Length", str(len(output)))])
+        return [output]
+
+    async def content():
+        for chunk in chunks:
+            yield chunk
+
+    middleware = WSGIMiddleware(app)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=middleware),
+            base_url="http://testserver",
+        ) as client:
+            response = await client.post("/", content=content())
+            assert response.status_code == 200
+            assert response.json() == [part.hex() for part in expected]
+    finally:
+        middleware.executor.shutdown(wait=True)
