@@ -388,7 +388,7 @@ class ASGIResponder:
                             name.strip().decode("latin1"),
                             value.strip().decode("latin1"),
                         )
-                        for name, value in message["headers"]
+                        for name, value in message.get("headers", ())
                     ],
                     None,
                 )
