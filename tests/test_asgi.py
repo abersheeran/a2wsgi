@@ -163,6 +163,27 @@ def test_asgi_get():
         assert response.text == "Hello, world!"
 
 
+@pytest.mark.asyncio
+async def test_asgi_response_start_without_headers():
+    async def empty_response(scope, receive, send):
+        await send({"type": "http.response.start", "status": 204})
+        await send({"type": "http.response.body", "body": b""})
+
+    loop = asyncio.get_running_loop()
+    app = ASGIMiddleware(empty_response, loop=loop)
+
+    def get_response():
+        with httpx.Client(
+            transport=httpx.WSGITransport(app=app), base_url="http://testserver:80"
+        ) as client:
+            return client.get("/")
+
+    response = await loop.run_in_executor(None, get_response)
+    assert response.status_code == 204
+    assert not response.headers
+    assert response.content == b""
+
+
 def test_asgi_post():
     app = ASGIMiddleware(echo_body)
     with httpx.Client(
